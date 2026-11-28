@@ -24,15 +24,31 @@ public void sheetImageSelected(File selection) {
 
 /**
  * @brief Asks how wide the picture will be printed.
+ * @param why One line on where the suggested width came from.
  * @return Width in mm, or NaN if cancelled.
  */
-float askPrintedWidth(String name, float suggested) {
-  String a = javax.swing.JOptionPane.showInputDialog(null,
-    "How wide should \"" + name + "\" be when printed (mm)?\n"
+float askPrintedWidth(String name, float suggested, String why) {
+  String a = javax.swing.JOptionPane.showInputDialog(dialogParent(),
+    "How wide should \"" + name + "\" be when printed (mm)?\n" + why + "\n"
     + "The twin and the printable PDF both use this size.", nf(suggested, 0, 1));
   if (a == null) return Float.NaN;
   float v = parseFloat(trim(a));
   return (Float.isNaN(v) || v < 10 || v > 400) ? Float.NaN : v;
+}
+
+/**
+ * @return The twin's window, so a dialog opens in front of it (with no parent
+ * it can open behind the window, and the twin looks frozen until it is answered).
+ */
+java.awt.Component dialogParent() {
+  try {
+    Object n = surface.getNative();
+    if (n instanceof java.awt.Component) return javax.swing.SwingUtilities.getWindowAncestor((java.awt.Component) n);
+  }
+  catch (Exception e) {
+    // fall through: no parent
+  }
+  return null;
 }
 
 /** @return Pixels per mm from a PNG pHYs chunk or a JPEG JFIF header, or NaN. */
@@ -196,7 +212,37 @@ PImage renderSheetSurface(PImage pic, SheetLayout_c L) {
   g.beginDraw();
   drawSheet(g, pic, L, false);
   g.endDraw();
-  return g.get();
+  return atPixelSize(g.get(), ceil(L.PW), ceil(L.PH));
+}
+
+/**
+ * @return img at exactly w x h pixels. Processing 4.5 draws off-screen images
+ * at the screen's pixel density, so on a Retina Mac createGraphics(w, h) gives
+ * a 2w x 2h image. The sheet must be 1 pixel per mm, or the twin sees the
+ * picture at twice its size, away from the robot's start cross.
+ */
+PImage atPixelSize(PImage src, int w, int h) {
+  src.loadPixels();
+  int sw = src.pixelWidth, sh = src.pixelHeight;   // the real pixels (2x on Retina)
+  PImage dst = createImage(w, h, RGB);              // a plain image, density 1
+  dst.loadPixels();
+  for (int y = 0; y < h; y++) {
+    int y0 = y * sh / h, y1 = max(y0 + 1, (y + 1) * sh / h);
+    for (int x = 0; x < w; x++) {
+      int x0 = x * sw / w, x1 = max(x0 + 1, (x + 1) * sw / w);
+      int r = 0, gr = 0, b = 0, n = 0;              // average of the block
+      for (int yy = y0; yy < y1 && yy < sh; yy++) {
+        for (int xx = x0; xx < x1 && xx < sw; xx++) {
+          int c = src.pixels[yy * sw + xx];
+          r += (c >> 16) & 0xff; gr += (c >> 8) & 0xff; b += c & 0xff; n++;
+        }
+      }
+      n = max(1, n);
+      dst.pixels[y * w + x] = 0xff000000 | ((r / n) << 16) | ((gr / n) << 8) | (b / n);
+    }
+  }
+  dst.updatePixels();
+  return dst;
 }
 
 /** @brief Writes the printable PDF of the sheet (page size in mm). */

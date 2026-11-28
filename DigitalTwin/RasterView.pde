@@ -22,6 +22,9 @@ class RasterImage_c {
   float[] darkness = new float[1];
   float[] weight = new float[1];
   PImage image;
+  /** Changes whenever image changes (for ScaledImage_c). */
+  int version = 0;
+  ScaledImage_c view = new ScaledImage_c();
   boolean dirty = false;
 
   float coverage = 0;      // fraction of target cells with data
@@ -57,6 +60,7 @@ class RasterImage_c {
     darkness = new float[w * h];
     weight = new float[w * h];
     image = createImage(w, h, RGB);
+    version++;
     clear();
   }
 
@@ -156,6 +160,7 @@ class RasterImage_c {
       }
     }
     image.updatePixels();
+    version++;
     coverage = targetCells > 0 ? covered / (float) targetCells : 0;
     maeVsTruth = (surface != null && covered > 0) ? errSum / covered : -1;
   }
@@ -171,8 +176,7 @@ class RasterImage_c {
     float s = min(bw / w, bh / h);
     float dw = w * s, dh = h * s;
     pushStyle();
-    imageMode(CORNER);
-    image(image, bx + (bw - dw) / 2, by, dw, dh);
+    view.draw(image, version, bx + (bw - dw) / 2, by, dw, dh);
     noFill();
     stroke(120);
     rect(bx + (bw - dw) / 2, by, dw, dh);
