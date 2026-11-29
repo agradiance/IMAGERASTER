@@ -22,10 +22,15 @@ class PictureEditor_c {
   float vx, vy, vs = 1;
   int dragMode = 0;         // 0 none, 1-4 corners, 5 move, 6 new rectangle
   float grabX, grabY;
+  /** Why pxPerMm is known ("" if the file said, or if it isn't known). */
+  String scaleNote = "";
+  int version = 0;
+  ScaledImage_c view = new ScaledImage_c();
 
   boolean hasPicture() { return original != null; }
 
-  void open(PImage pic, String fileNameIn, String baseIn, float ppm) {
+  void open(PImage pic, String fileNameIn, String baseIn, float ppm, String scaleNoteIn) {
+    scaleNote = scaleNoteIn;
     original = pic.copy();
     float big = max(original.width, original.height);
     float k = big > 2400 ? 2400 / big : 1;
@@ -56,8 +61,8 @@ class PictureEditor_c {
     g.rotate(a);
     g.image(original, 0, 0);
     g.endDraw();
-    rotated = g.get();
-    rotated.loadPixels();
+    rotated = atPixelSize(g.get(), bw, bh);   // the crop and pxPerMm are in these pixels
+    version++;
     cx0 = fx0 * bw; cx1 = fx1 * bw; cy0 = fy0 * bh; cy1 = fy1 * bh;
   }
 
@@ -107,8 +112,7 @@ class PictureEditor_c {
     vs = min((width - 2 * margin) / rotated.width, (height - top - margin) / rotated.height);
     vx = (width - rotated.width * vs) / 2;
     vy = top + (height - top - margin - rotated.height * vs) / 2;
-    imageMode(CORNER);
-    image(rotated, vx, vy, rotated.width * vs, rotated.height * vs);
+    view.draw(rotated, version, vx, vy, rotated.width * vs, rotated.height * vs);
 
     float sx0 = vx + min(cx0, cx1) * vs, sx1 = vx + max(cx0, cx1) * vs;
     float sy0 = vy + min(cy0, cy1) * vs, sy1 = vy + max(cy0, cy1) * vs;
@@ -140,7 +144,10 @@ class PictureEditor_c {
 
     int cw = round(abs(cx1 - cx0)), ch = round(abs(cy1 - cy0));
     String size = cw + " x " + ch + " px";
-    if (!Float.isNaN(pxPerMm) && pxPerMm > 0) size += " (" + nf(cw / pxPerMm, 0, 0) + " x " + nf(ch / pxPerMm, 0, 0) + " mm at the file's size)";
+    if (!Float.isNaN(pxPerMm) && pxPerMm > 0) {
+      size += " = " + nf(cw / pxPerMm, 0, 0) + " x " + nf(ch / pxPerMm, 0, 0) + " mm"
+        + (scaleNote.length() > 0 ? " (" + scaleNote + ")" : " (the file's size)");
+    }
     fill(235);
     textSize(16);
     textAlign(LEFT, BASELINE);

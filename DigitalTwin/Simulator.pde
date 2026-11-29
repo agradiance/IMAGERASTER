@@ -38,6 +38,12 @@ class Simulator {
   int surfaceCacheY = -1;
   int surfaceCacheWidth = 0;
   int surfaceCacheHeight = 0;
+  /** Zoom the cache was cut for, and a counter that changes with every new cut. */
+  float surfaceCacheZoom = -1;
+  int surfaceCacheVersion = 0;
+  ScaledImage_c surfaceView = new ScaledImage_c();
+  ScaledImage_c overlayView = new ScaledImage_c();
+  ScaledImage_c truthView = new ScaledImage_c();
   PApplet applet;
 
   ModelParameters_c nominal = nominalModel();
@@ -655,15 +661,16 @@ class Simulator {
     }
     background(180);
     updateSurfaceViewportCache();
+    // The sheet and the overlay are drawn in screen pixels, already scaled.
+    drawSurfaceViewportCache();
+    if (overlay == 1 && rasterReal.count() > 0) drawOverlay(rasterReal);
+    if (overlay == 2 && rasterSim.count() > 0) drawOverlay(rasterSim);
 
     pushMatrix();
     translate(worldViewCentreX(), height / 2.0);
     scale(zoom, -zoom);
     translate(-viewCentreX, -viewCentreY);
     imageMode(CENTER);
-    drawSurfaceViewportCache();
-    if (overlay == 1 && rasterReal.count() > 0) drawOverlay(rasterReal);
-    if (overlay == 2 && rasterSim.count() > 0) drawOverlay(rasterSim);
     drawScanArea();
     drawTrail(realTrail, color(235, 125, 35, 170));
     drawTrail(simTrail, color(40, 100, 220, 150));
@@ -682,17 +689,15 @@ class Simulator {
     return (width - panel) / 2.0;
   }
 
+  /** @return Screen x of a world x (mm). */
+  float screenX(float wx) { return worldViewCentreX() + zoom * (wx - viewCentreX); }
+  /** @return Screen y of a world y (mm); world y points up. */
+  float screenY(float wy) { return height / 2.0 - zoom * (wy - viewCentreY); }
+
   /** @brief Lays a rebuilt image over the sheet, at the place it was scanned. */
   void drawOverlay(RasterImage_c r) {
-    pushStyle();
-    pushMatrix();
-    translate(r.x0, r.y0 + r.h);
-    scale(1, -1);
-    imageMode(CORNER);
-    tint(255, 215);
-    image(r.image, 0, 0, r.w, r.h);
-    popMatrix();
-    popStyle();
+    // The image's top row is its largest y.
+    overlayView.draw(r.image, r.version, screenX(r.x0), screenY(r.y0 + r.h), r.w * zoom, r.h * zoom, 215 / 255.0);
   }
 
   void drawScanArea() {
@@ -743,8 +748,7 @@ class Simulator {
     y += textH;
     if (truth != null) {
       float s = min(imgW / truth.width, imgH / truth.height);
-      imageMode(CORNER);
-      image(truth, panelX + margin + (imgW - truth.width * s) / 2, y, truth.width * s, truth.height * s);
+      truthView.draw(truth, 0, panelX + margin + (imgW - truth.width * s) / 2, y, truth.width * s, truth.height * s);
     }
     y += imgH + margin;
 
@@ -794,6 +798,7 @@ class Simulator {
       return;
     }
     boolean cacheContainsView = surfaceViewportCache != null
+      && zoom == surfaceCacheZoom
       && visibleX0 >= surfaceCacheX
       && visibleY0 >= surfaceCacheY
       && visibleX1 <= surfaceCacheX + surfaceCacheWidth
@@ -808,18 +813,21 @@ class Simulator {
     surfaceCacheWidth = cacheRight - surfaceCacheX;
     surfaceCacheHeight = cacheBottom - surfaceCacheY;
     surfaceViewportCache = surfaceImage.get(surfaceCacheX, surfaceCacheY, surfaceCacheWidth, surfaceCacheHeight);
+    surfaceCacheZoom = zoom;
+    surfaceCacheVersion++;
   }
 
+  /**
+   * @brief Draws the visible part of the sheet in screen pixels. It is scaled
+   * once per zoom level (ScaledImage_c), not every frame: rescaling the whole
+   * sheet every frame was what made the twin slow.
+   */
   void drawSurfaceViewportCache() {
     if (surfaceViewportCache == null) return;
-    float worldX = surfaceOffsetX + surfaceCacheX + surfaceCacheWidth / 2.0 - surfaceImage.width / 2.0;
-    float worldY = surfaceOffsetY + surfaceImage.height / 2.0 - (surfaceCacheY + surfaceCacheHeight / 2.0);
-    // The world is drawn upside down (scale(zoom, -zoom)); flip the image back.
-    pushMatrix();
-    translate(worldX, worldY);
-    scale(1, -1);
-    image(surfaceViewportCache, 0, 0);
-    popMatrix();
+    float left = surfaceOffsetX + surfaceCacheX - surfaceImage.width / 2.0;   // world mm
+    float top = surfaceOffsetY + surfaceImage.height / 2.0 - surfaceCacheY;   // world mm
+    surfaceView.draw(surfaceViewportCache, surfaceCacheVersion, screenX(left), screenY(top),
+      surfaceCacheWidth * zoom, surfaceCacheHeight * zoom);
   }
 
   void drawGhost() {
@@ -1063,7 +1071,8 @@ class Simulator {
   void loadSheetFile(File f) {
     String n = f.getName();
     String lower = n.toLowerCase();
-    String base = n.replaceAll("\\.[^.]*$", "").replaceAll("[^A-Za-z0-9_-]", "_");
+    String stem = n.replaceAll("\\.[^.]*$", "");                // the name as saved
+    String base = stem.replaceAll("[^A-Za-z0-9_-]", "_");      // safe for new files
     if (lower.endsWith(".pdf")) {
       savedMessage = "PDFs can't be loaded: open it in Preview, File > Export, PNG (150 pixels/inch), and load the PNG.";
       return;
@@ -1071,7 +1080,7 @@ class Simulator {
     // A sheet made by make_sheet.py: its .json next to its _surface.png.
     if (lower.endsWith(".json")) {
       JSONObject j = loadJSONObject(f.getAbsolutePath());
-      File png = new File(f.getParentFile(), base + "_surface.png");
+      File png = new File(f.getParentFile(), stem + "_surface.png");
       PImage img = png.exists() ? loadImage(png.getAbsolutePath()) : null;
       if (j == null || img == null || !j.hasKey("offset_x_mm")) {
         savedMessage = n + ": expected a make_sheet.py .json with its _surface.png beside it.";
@@ -1093,20 +1102,47 @@ class Simulator {
     JSONObject place = pngTextJson(bytes, "rasterbot-template");
     if (place != null && place.hasKey("w_mm")) {
       float w = place.getFloat("w_mm"), h = place.getFloat("h_mm");
+      // The template has no scan settings; its sheet's .json (same folder) does.
+      String sheet = place.getString("sheet", base);
+      JSONObject settings = null;
+      File info = new File(f.getParentFile(), sheet + ".json");
+      if (info.exists()) {
+        try {
+          JSONObject ij = loadJSONObject(info.getAbsolutePath());
+          if (ij != null && ij.hasKey("settings")) settings = ij.getJSONObject("settings");
+        }
+        catch (Exception e) {
+          println(info.getName() + " could not be read: " + e.getMessage());
+        }
+      }
       PImage surf = createImage(round(w), round(h), RGB);
       surf.copy(pic, 0, 0, pic.width, pic.height, 0, 0, surf.width, surf.height);
       float ox = place.getFloat("x0_mm") + w / 2, oy = place.getFloat("y0_mm") + h / 2;
       JSONObject j = new JSONObject();
-      j.setString("sheet", place.getString("sheet", base));
+      j.setString("sheet", sheet);
       j.setFloat("offset_x_mm", ox);
       j.setFloat("offset_y_mm", oy);
+      if (settings != null) j.setJSONObject("settings", settings);
       surf.save(sketchPath("surface.png"));
       saveJSONObject(j, sketchPath("surface.json"));
-      installSheet(surf, ox, oy, null, j.getString("sheet"));
+      installSheet(surf, ox, oy, settings, sheet);
+      if (settings == null) {
+        savedMessage = "Loaded " + n + ". " + sheet + ".json was not beside it, so the scan settings were not changed: "
+          + "type the Rows and Row length printed on the sheet into the dashboard and press C.";
+      }
       return;
     }
     // Any picture: rotate and crop it first, then lay it out like make_sheet.py.
-    editor.open(pic, n, base, imagePxPerMm(bytes));
+    // Pictures sent by WhatsApp, email or screenshot lose their size. If the
+    // picture has a page's shape, assume it is a whole A4 page (true size).
+    float ppm = imagePxPerMm(bytes);
+    String note = "";
+    float aspect = max(pic.width, pic.height) / (float) min(pic.width, pic.height);
+    if (Float.isNaN(ppm) && abs(aspect - sqrt(2)) < 0.03) {
+      ppm = max(pic.width, pic.height) / 297.0;
+      note = "assuming the picture is a whole A4 page";
+    }
+    editor.open(pic, n, base, ppm, note);
     editing = true;
     savedMessage = "Rotate and crop the picture, then press Enter.";
   }
@@ -1123,8 +1159,12 @@ class Simulator {
 
   /** @brief Asks the printed width, lays the picture out, writes the PDF and switches to it. */
   void makeSheetFromPicture(PImage pic, String n, String base, float ppm) {
-    float suggested = (!Float.isNaN(ppm) && ppm > 1.9 && ppm < 200) ? pic.width / ppm : 150;
-    float w = askPrintedWidth(n, round(suggested * 10) / 10.0);
+    boolean known = !Float.isNaN(ppm) && ppm > 1.9 && ppm < 200;
+    float suggested = known ? pic.width / ppm : 150;
+    String why = !known ? "The picture doesn't say how big it is: 150 mm is only a guess. Measure the drawing on your printed sheet."
+      : editor.scaleNote.length() > 0 ? "Measured " + editor.scaleNote + " (if it was printed on A3, multiply by 1.41)."
+      : "Measured from the size saved in the file.";
+    float w = askPrintedWidth(n, round(suggested * 10) / 10.0, why);
     if (Float.isNaN(w)) {
       savedMessage = "Cancelled (the width must be 10 to 400 mm).";
       return;
@@ -1132,7 +1172,8 @@ class Simulator {
     float h = w * pic.height / (float) pic.width;
     SheetLayout_c L = layoutSheet(base, w, h, controller.config.row_pitch_mm);
     if (L == null) {
-      savedMessage = n + " at " + nf(w, 0, 0) + " x " + nf(h, 0, 0) + " mm doesn't fit on A3 with the robot's start: try it smaller.";
+      savedMessage = n + " at " + nf(w, 0, 0) + " x " + nf(h, 0, 0) + " mm doesn't fit on A3 with the robot's start area. "
+        + "Press E and crop to just the drawing (A trims white margins), or give a smaller width.";
       return;
     }
     PImage surf = renderSheetSurface(pic, L);
