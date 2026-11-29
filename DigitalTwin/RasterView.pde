@@ -22,6 +22,9 @@ class RasterImage_c {
   float[] darkness = new float[1];
   float[] weight = new float[1];
   PImage image;
+  /** Changes whenever image changes (for ScaledImage_c). */
+  int version = 0;
+  ScaledImage_c view = new ScaledImage_c();
   boolean dirty = false;
 
   float coverage = 0;      // fraction of target cells with data
@@ -57,6 +60,7 @@ class RasterImage_c {
     darkness = new float[w * h];
     weight = new float[w * h];
     image = createImage(w, h, RGB);
+    version++;
     clear();
   }
 
@@ -156,6 +160,7 @@ class RasterImage_c {
       }
     }
     image.updatePixels();
+    version++;
     coverage = targetCells > 0 ? covered / (float) targetCells : 0;
     maeVsTruth = (surface != null && covered > 0) ? errSum / covered : -1;
   }
@@ -171,8 +176,7 @@ class RasterImage_c {
     float s = min(bw / w, bh / h);
     float dw = w * s, dh = h * s;
     pushStyle();
-    imageMode(CORNER);
-    image(image, bx + (bw - dw) / 2, by, dw, dh);
+    view.draw(image, version, bx + (bw - dw) / 2, by, dw, dh);
     noFill();
     stroke(120);
     rect(bx + (bw - dw) / 2, by, dw, dh);
@@ -180,16 +184,20 @@ class RasterImage_c {
   }
 }
 
-/** @return Mean |darkness difference| where both rebuilds have data, or -1. */
+/**
+ * @return Mean |darkness difference| over a's scan area where both rebuilds
+ * have data, or -1. The grids are matched by world position, so they may differ.
+ */
 float compareRebuilds(RasterImage_c a, RasterImage_c b) {
-  if (a.w != b.w || a.h != b.h) return -1;
   float sum = 0;
   int n = 0;
   for (int j = 0; j < a.h; j++) {
     for (int i = 0; i < a.w; i++) {
       float wx = a.x0 + i + 0.5, wy = a.y0 + j + 0.5;
       if (wx < a.tx0 || wx > a.tx1 || wy < a.ty0 || wy > a.ty1) continue;
-      float da = a.darknessAt(i, j), db = b.darknessAt(i, j);
+      int bi = floor(wx - b.x0), bj = floor(wy - b.y0);
+      if (bi < 0 || bj < 0 || bi >= b.w || bj >= b.h) continue;
+      float da = a.darknessAt(i, j), db = b.darknessAt(bi, bj);
       if (da < 0 || db < 0) continue;
       sum += abs(da - db);
       n++;

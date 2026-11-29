@@ -8,11 +8,17 @@ from pathlib import Path
 here = Path(__file__).resolve().parent
 src = (here / "dashboard.html").read_text(encoding="utf-8")
 
-# dashboard.html starts with <title>, <meta> and <style>; put those in <head>.
+# dashboard.html starts with <meta charset>, <title>, <meta> and <style>; put
+# those in <head>. Its own charset line lets the file open correctly straight
+# from disk too (without it browsers read the UTF-8 as Windows-1252, so a
+# "\u00d7" shows as "\u00c3\u2014").
+CHARSET = '<meta charset="utf-8">'
+if not src.startswith(CHARSET):
+    raise SystemExit(f"dashboard.html must start with {CHARSET}")
 cut = src.index("</style>") + len("</style>")
 head, body = src[:cut], src[cut:]
 page = (
-    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
     + head
     + "\n</head>\n<body>\n"

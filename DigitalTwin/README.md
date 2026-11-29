@@ -21,6 +21,11 @@ same way, so the twin and the real robot can be compared run for run.
 | P | switch the physical model: **Nominal** (template assumptions) or **Calibrated** (your Phase 1 values) |
 | C | copy the scan settings from the robot's dashboard (on the robot's WiFi) |
 | M | sandbox / **live comparison** with the real robot |
+| I | **load your own picture** as the sheet: rotate and crop it, then give its printed width (also writes a printable PDF) |
+| E | rotate/crop that picture again |
+| L | **load a robot scan** (the dashboard's *Download CSV*) into the "Real robot" panel |
+| A | **fit the sheet to that robot scan**: finds the printed size and where the robot really started (see below) |
+| O | lay the robot's (or the twin's) rebuilt image over the sheet |
 | R / G | image rebuilds panel / telemetry graphs |
 | T, +/-, arrows | track the robot, zoom, pan |
 
@@ -41,12 +46,32 @@ scan settings cover it. The twin reads both when it starts.
 
 ## Use your own picture
 
-Any picture works (a drawing, a logo, a photo). One command makes the printed sheet and the twin's
-copy together, so they always match:
+**In the twin (easiest):** press **I** and pick a PNG or JPG. A full-window editor opens first:
+
+| In the editor | Does |
+|---|---|
+| drag | draw the crop; drag inside it to move it, drag a corner to resize |
+| `[` / `]` | rotate 1° anticlockwise / clockwise (`{` / `}` = 0.1°) |
+| R | rotate 90° |
+| A | auto-crop: trim the white margins around the drawing |
+| F | no crop (whole picture) |
+| Enter / Esc | use it / cancel |
+
+The rows run left to right across the picture as the editor shows it, so rotate it the way you
+want the robot to scan it. Press Enter, then type how wide you want it printed (mm). The twin lays it out (start cross, wheel ticks, ruler), switches to it at once, and writes
+`sheets/<name>.pdf` to print at 100 % plus the dashboard settings that cover it (Rows, Row length;
+shown in the status line and printed on the sheet). You can also pick a sheet `.json` or
+`_template.png` made by the script below. PDFs can't be loaded: export the page as PNG from Preview
+first. The new sheet is saved as `surface.png`, so it is still there next time.
+
+**With the script:** any picture works (a drawing, a logo, a photo). One command makes the printed
+sheet and the twin's copy together, so they always match:
 
 ```
 python3 tools/make_sheet.py my_picture.png --width 150          # grey levels kept
 python3 tools/make_sheet.py my_picture.png --width 150 --bw     # pure black and white
+python3 tools/make_sheet.py photo.jpg --rotate -3.5 --autocrop --bw   # straighten, trim margins
+python3 tools/make_sheet.py scan.png --crop 120,80,1900,1300   # keep a pixel box (left,top,right,bottom)
 python3 tools/make_sheet.py --use test_sheet                    # back to the test sheet
 ```
 
@@ -64,6 +89,32 @@ The robot itself needs about 10 cm of flat table beyond both ends of the rows.
 `tools/make_test_sheet.py` regenerates the test sheet. You can also export any sheet from Inkscape
 as PNG at **25.4 dpi** (= 1 px/mm) and set `SURFACE_OFFSET_X_MM/Y_MM` in `DigitalTwin.pde` by hand,
 but then delete `surface.json` so it doesn't override them.
+
+## Bring a robot scan into the twin
+
+**After the scan (any time):**
+
+1. On the dashboard, after a scan, press **Download CSV** (the page must be opened from the robot).
+2. In the twin press **L** and pick that CSV. It shows in the *Real robot* panel and its path is
+   drawn in orange on the sheet. The twin copies the scan's settings from the file (rows, row length,
+   pitch, path).
+3. Press **S**: the twin scans the same way, and when it finishes the panel shows **twin vs robot**
+   (mean image difference) and writes it to `runs/summary.csv`.
+4. Press **O** to lay the robot's rebuild over the sheet (press again for the twin's), to see where
+   it lands relative to the printed shapes.
+
+**If the overlay doesn't line up, press A.** Two things make the robot's image land off the
+sheet: the paper was printed at another size (a printer's "fit to page" shrinks it), or the robot
+was placed somewhere other than the printed cross. **A** tries sheet sizes from 60 % to 140 % and
+shifts of up to 60 mm, and keeps the one whose darkness best matches what the robot's sensors saw
+(correlation, shown before and after). It saves the fitted sheet as `surface.png`/`surface.json`
+(with `fitted_scale` and `fitted_to`), reloads the scan and rescans the twin the same way. Example:
+a page printed at 90 % and a robot started 18.5 mm off the cross went from match 0.32 to 0.95 and
+twin vs robot from 23 % to 7 %. To print a sheet that matches the twin exactly next time, print its
+PDF at 100 % and start on the cross; `I` or `make_sheet.py --use` puts the original sheet back.
+
+The twin also loads its own `runs/*_robot.csv` files and the template's 14-column Serial/TCP log.
+The sheet in the twin must be the one you scanned (see *Use your own picture*).
 
 ## Live comparison with the real robot
 

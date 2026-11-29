@@ -28,8 +28,9 @@ class Simulator {
   final float maximumZoom = 6.0;
   final int SANDBOX = 0, LIVE_COMPARISON = 1;
 
-  final float surfaceOffsetX;
-  final float surfaceOffsetY;
+  float surfaceOffsetX;
+  float surfaceOffsetY;
+  String sheetName = "surface.png";
 
   PImage surfaceImage;
   PImage surfaceViewportCache;
@@ -37,6 +38,12 @@ class Simulator {
   int surfaceCacheY = -1;
   int surfaceCacheWidth = 0;
   int surfaceCacheHeight = 0;
+  /** Zoom the cache was cut for, and a counter that changes with every new cut. */
+  float surfaceCacheZoom = -1;
+  int surfaceCacheVersion = 0;
+  ScaledImage_c surfaceView = new ScaledImage_c();
+  ScaledImage_c overlayView = new ScaledImage_c();
+  ScaledImage_c truthView = new ScaledImage_c();
   PApplet applet;
 
   ModelParameters_c nominal = nominalModel();
@@ -71,6 +78,18 @@ class Simulator {
   String savedMessage = "Results are saved in the sketch's runs/ folder.";
 
   // ---- Robot settings (fetched from the dashboard in a background thread) ---
+  // ---- A saved robot scan, loaded with L (dashboard "Download CSV") ---------
+  volatile File pendingCsv = null;
+  /** The robot scan CSV loaded last (A refits the sheet to it). */
+  File lastRobotCsv = null;
+  volatile File pendingSheet = null;
+  PictureEditor_c editor = new PictureEditor_c();
+  boolean editing = false;
+  boolean realFromFile = false;
+  /** O cycles what is laid over the sheet: 0 nothing, 1 robot rebuild, 2 twin rebuild. */
+  int overlay = 0;
+  String realSource = "";
+
   volatile JSONObject fetchedConfig = null;
   volatile boolean configFetchInProgress = false;
   volatile String configFetchError = null;
@@ -123,12 +142,8 @@ class Simulator {
       configStatus = "Sheet \"" + sheet.getString("sheet", "surface.png") + "\": " + controller.config.describe()
         + " (C copies the robot's)";
     }
-    // Start with the scan area in view.
-    viewCentreX = controller.config.row_length_mm / 2.0 + 40;
-    viewCentreY = controller.config.side * (controller.config.rows - 1) * controller.config.row_pitch_mm / 2.0;
-    float spanX = controller.config.row_length_mm + 220;
-    float spanY = (controller.config.rows - 1) * controller.config.row_pitch_mm + 200;
-    zoom = constrain(min((width - telemetryPanelWidth()) / spanX, height / spanY), minimumZoom, maximumZoom);
+    if (sheet != null) sheetName = sheet.getString("sheet", "surface.png");
+    frameView();
     lastSimulationUpdateMs = millis();
 
     motorGraph = new TimeSeriesGraph("Motor PWM", graphWindowMs, true);
@@ -155,7 +170,18 @@ class Simulator {
 
   void update() {
     updateTcpConnection();
+    if (editing) return;   // the model waits while you rotate/crop a picture
     applyFetchedConfig();
+    if (pendingSheet != null) {
+      File f = pendingSheet;
+      pendingSheet = null;
+      loadSheetFile(f);
+    }
+    if (pendingCsv != null) {
+      File f = pendingCsv;
+      pendingCsv = null;
+      loadRobotCsv(f);
+    }
     updateRobotModel();
     collectSimSamples();
     checkSimRunEnd();
@@ -301,10 +327,195 @@ class Simulator {
     if (simulatorMode == LIVE_COMPARISON) {
       simDoneForLive = true;
       compareLiveRun();
-    } else if (repeatsRemaining > 0) {
+      return;
+    }
+    if (realFromFile && rasterReal.count() > 0) compareLoadedScan();
+    if (repeatsRemaining > 0) {
       repeatsRemaining--;
       beginSimRun();
     }
+  }
+
+  // ======================================================================
+  // A saved robot scan (L): the dashboard's CSV, or the twin's own *_robot.csv
+  // ======================================================================
+
+  void chooseRobotCsv() {
+    if (simulatorMode != SANDBOX) {
+      savedMessage = "Loading a saved scan works in sandbox mode (press M first).";
+      return;
+    }
+    selectInput("Choose a robot scan CSV (the dashboard's Download CSV)", "robotCsvSelected");
+  }
+
+  /**
+   * @brief Reads a scan CSV, sets the twin's scan settings to match it, and
+   * shows it as the real robot's rebuild. Accepts the dashboard format
+   * (seq,t_ms,x_mm,y_mm,theta_rad,dn1..dn5,state,row) with or without a
+   * header, and the template's 14-column telemetry log.
+   */
+  void loadRobotCsv(File file) {
+    String[] lines = loadStrings(file.getAbsolutePath());
+    if (lines == null) {
+      savedMessage = "Could not read " + file.getName();
+      return;
+    }
+    int it = -1, ix = -1, iy = -1, ith = -1, ist = -1, irow = -1;
+    int[] idn = {-1, -1, -1, -1, -1};
+    boolean first = true;
+    ArrayList<ScanSample_c> loaded = new ArrayList<ScanSample_c>();
+    for (String raw : lines) {
+      String l = trim(raw);
+      if (l.length() == 0 || l.startsWith("#")) continue;
+      String[] f = split(l, ',');
+      if (first) {
+        first = false;
+        if (l.matches(".*[a-df-zA-DF-Z_].*")) {           // a header row
+          for (int k = 0; k < f.length; k++) {
+            String h = trim(f[k]).toLowerCase();
+            if (h.equals("t_ms") || h.equals("timestamp_ms") || h.equals("time_ms") || h.equals("t") || h.equals("ms")) it = k;
+            if (h.equals("x_mm") || h.equals("x")) ix = k;
+            if (h.equals("y_mm") || h.equals("y")) iy = k;
+            if (h.equals("theta_rad") || h.equals("theta") || h.equals("th")) ith = k;
+            for (int d = 0; d < 5; d++) if (h.equals("dn" + (d + 1))) idn[d] = k;
+            if (h.equals("state")) ist = k;
+            if (h.equals("row")) irow = k;
+          }
+          continue;
+        } else if (f.length == 14) {                         // template telemetry
+          it = 0; ix = 1; iy = 2; ith = 3;
+          for (int d = 0; d < 5; d++) idn[d] = 8 + d;
+        } else if (f.length >= 12) {                         // dashboard, no header
+          it = 1; ix = 2; iy = 3; ith = 4; ist = 10; irow = 11;
+          for (int d = 0; d < 5; d++) idn[d] = 5 + d;
+        }
+      }
+      if (it < 0 || ix < 0 || iy < 0 || ith < 0 || idn[4] < 0) {
+        savedMessage = file.getName() + ": needs t_ms, x, y, theta and dn1..dn5 columns.";
+        return;
+      }
+      int need = max(max(max(it, ix), max(iy, ith)), max(idn[4], max(ist, irow)));
+      if (f.length <= need) continue;
+      ScanSample_c s = new ScanSample_c();
+      float t = parseFloat(f[it]);
+      s.x = parseFloat(f[ix]);
+      s.y = parseFloat(f[iy]);
+      s.theta = parseFloat(f[ith]);
+      if (Float.isNaN(t) || Float.isNaN(s.x) || Float.isNaN(s.y) || Float.isNaN(s.theta)) continue;
+      s.t_ms = (long) t;
+      boolean ok = true;
+      for (int d = 0; d < 5; d++) {
+        s.dn[d] = parseFloat(f[idn[d]]);
+        if (Float.isNaN(s.dn[d])) ok = false;
+      }
+      if (!ok) continue;
+      s.state = ist >= 0 ? round(parseFloat(f[ist])) : -1;
+      s.row = irow >= 0 ? round(parseFloat(f[irow])) : 0;
+      s.true_x = Float.NaN;
+      s.true_y = Float.NaN;
+      s.true_theta = Float.NaN;
+      loaded.add(s);
+    }
+    if (loaded.size() < 20) {
+      savedMessage = file.getName() + ": not enough readable rows.";
+      return;
+    }
+
+    // Work out the scan settings from the samples (rows, row length, pitch,
+    // side, path), so the twin can scan exactly the same way.
+    String settingsNote = "Scan settings kept (the file has no state/row columns).";
+    boolean changed = false;
+    if (ist >= 0 && irow >= 0) {
+      RasterConfig_c c = controller.config.copy();
+      int maxRow = 0;
+      float maxX = -1e9;
+      boolean uturn = false;
+      float[] sumY = new float[256];
+      int[] cnt = new int[256];
+      for (ScanSample_c s : loaded) {
+        if (s.state == controller.TURNING_OUT || s.state == controller.SHIFTING
+          || s.state == controller.TURNING_IN || s.state == controller.OVERRUN) uturn = true;
+        if (s.state != controller.SCANNING_ROW || s.row < 0 || s.row > 255) continue;
+        maxRow = max(maxRow, s.row);
+        if (s.row % 2 == 0) maxX = max(maxX, s.x);
+        sumY[s.row] += s.y;
+        cnt[s.row]++;
+      }
+      FloatList gaps = new FloatList();
+      int prevRow = -1;
+      float prevY = 0;
+      for (int r = 0; r <= maxRow; r++) {
+        if (cnt[r] == 0) continue;
+        float m = sumY[r] / cnt[r];
+        if (prevRow >= 0) gaps.append((m - prevY) / (r - prevRow));
+        prevRow = r;
+        prevY = m;
+      }
+      c.rows = maxRow + 1;
+      c.pattern = uturn ? PATTERN_UTURN : PATTERN_BACK_AND_FORTH;
+      if (maxX > 20) c.row_length_mm = round(maxX);
+      if (gaps.size() > 0) {
+        gaps.sort();
+        float pitch = gaps.get(gaps.size() / 2);
+        c.side = pitch < 0 ? -1 : 1;
+        c.row_pitch_mm = max(2, round(abs(pitch) * 2) / 2.0);
+      }
+      changed = !c.describe().equals(controller.config.describe()) || c.side != controller.config.side;
+      if (!controller.isRunning() && controller.setConfig(c)) {
+        settingsNote = "Twin set to the scan's settings: " + controller.config.describe() + ".";
+      } else {
+        settingsNote = "Stop the twin (X) and load again to copy the scan's settings.";
+      }
+    }
+
+    // No state column: label the scan rows like the live comparison does.
+    RasterConfig_c c = controller.config;
+    for (ScanSample_c s : loaded) {
+      if (s.state >= 0) continue;
+      boolean alongRow = abs(sin(s.theta)) < 0.35;
+      s.state = (alongRow && s.x >= 0 && s.x <= c.row_length_mm) ? controller.SCANNING_ROW : controller.MARGIN;
+      s.row = constrain(round(s.y / (c.side * c.row_pitch_mm)), 0, c.rows - 1);
+    }
+
+    realFromFile = true;
+    lastRobotCsv = file;
+    realSource = file.getName();
+    rasterReal.setArea(controller.config, calibrated);
+    realSamples.clear();
+    realTrail.clear();
+    for (ScanSample_c s : loaded) {
+      realSamples.add(s);
+      realTrail.add(new PVector(s.x, s.y));
+      if (s.state == controller.SCANNING_ROW || s.state == controller.OVERRUN) {
+        rasterReal.addReading(s.x, s.y, s.theta, s.dn, calibrated);
+      }
+    }
+    rasterReal.dirty = true;
+    rasterReal.rebuild(surfaceImage, surfaceOffsetX, surfaceOffsetY, calibrated.offImageReflectance);
+    float durationS = (loaded.get(loaded.size() - 1).t_ms - loaded.get(0).t_ms) / 1000.0;
+    realResult = "Robot (" + realSource + "): coverage " + pct(rasterReal.coverage)
+      + ", error vs sheet " + pct(rasterReal.maeVsTruth);
+    appendSummary(sketchPath("runs/summary.csv"), summaryHeader(),
+      summaryLine("robot", "-", durationS, loaded.size(), rasterReal, -1, -1, -1, 0, realSource));
+    configStatus = settingsNote;
+    simVsReal = -1;
+    if (!changed && !simRunPending && rasterSim.count() > 0) {
+      compareLoadedScan();
+    } else {
+      simResult = "Loaded " + realSource + " (" + loaded.size() + " samples). Press S to scan the twin the same way;"
+        + " the twin vs robot score appears when it finishes.";
+    }
+    println(realResult);
+  }
+
+  /** @brief Twin's last scan vs the loaded robot scan. */
+  void compareLoadedScan() {
+    simVsReal = compareRebuilds(rasterSim, rasterReal);
+    String modelTag = activeModel == nominal ? "nominal" : "calibrated";
+    appendSummary(sketchPath("runs/summary.csv"), summaryHeader(),
+      summaryLine("twin_vs_robot", modelTag, 0, 0, rasterSim, simVsReal, -1, -1, 0, realSource));
+    savedMessage = "Twin vs robot (" + realSource + "): " + pct(simVsReal) + " different. Saved in runs/summary.csv";
+    println(savedMessage);
   }
 
   // ======================================================================
@@ -314,6 +525,8 @@ class Simulator {
   /** @brief Starts the twin together with the real robot. */
   void startLiveRun(TCPTelemetry_c sample) {
     beginSimRun();
+    realFromFile = false;
+    realSource = "live";
     rasterReal.setArea(controller.config, calibrated);
     realSamples.clear();
     realTrail.clear();
@@ -445,15 +658,22 @@ class Simulator {
   // ======================================================================
 
   void draw() {
+    if (editing) {
+      editor.draw();
+      return;
+    }
     background(180);
     updateSurfaceViewportCache();
+    // The sheet and the overlay are drawn in screen pixels, already scaled.
+    drawSurfaceViewportCache();
+    if (overlay == 1 && rasterReal.count() > 0) drawOverlay(rasterReal);
+    if (overlay == 2 && rasterSim.count() > 0) drawOverlay(rasterSim);
 
     pushMatrix();
     translate(worldViewCentreX(), height / 2.0);
     scale(zoom, -zoom);
     translate(-viewCentreX, -viewCentreY);
     imageMode(CENTER);
-    drawSurfaceViewportCache();
     drawScanArea();
     drawTrail(realTrail, color(235, 125, 35, 170));
     drawTrail(simTrail, color(40, 100, 220, 150));
@@ -470,6 +690,17 @@ class Simulator {
   float worldViewCentreX() {
     float panel = (showTelemetry || showRaster) ? telemetryPanelWidth() : 0;
     return (width - panel) / 2.0;
+  }
+
+  /** @return Screen x of a world x (mm). */
+  float screenX(float wx) { return worldViewCentreX() + zoom * (wx - viewCentreX); }
+  /** @return Screen y of a world y (mm); world y points up. */
+  float screenY(float wy) { return height / 2.0 - zoom * (wy - viewCentreY); }
+
+  /** @brief Lays a rebuilt image over the sheet, at the place it was scanned. */
+  void drawOverlay(RasterImage_c r) {
+    // The image's top row is its largest y.
+    overlayView.draw(r.image, r.version, screenX(r.x0), screenY(r.y0 + r.h), r.w * zoom, r.h * zoom, 215 / 255.0);
   }
 
   void drawScanArea() {
@@ -520,8 +751,7 @@ class Simulator {
     y += textH;
     if (truth != null) {
       float s = min(imgW / truth.width, imgH / truth.height);
-      imageMode(CORNER);
-      image(truth, panelX + margin + (imgW - truth.width * s) / 2, y, truth.width * s, truth.height * s);
+      truthView.draw(truth, 0, panelX + margin + (imgW - truth.width * s) / 2, y, truth.width * s, truth.height * s);
     }
     y += imgH + margin;
 
@@ -535,12 +765,12 @@ class Simulator {
     y += textH + margin;
 
     fill(200, 100, 20);
-    text("Real robot (live comparison, M)", panelX + margin, y + textH * 0.8);
+    text(realFromFile ? "Real robot - " + realSource : "Real robot (M live, L load a scan CSV)", panelX + margin, y + textH * 0.8);
     y += textH;
     rasterReal.draw(panelX + margin, y, imgW, imgH);
     y += imgH + 2;
     fill(60);
-    String realLine = rasterReal.count() == 0 ? "No robot scan yet."
+    String realLine = rasterReal.count() == 0 ? "No robot scan yet. Press L to load one."
       : "Coverage " + pct(rasterReal.coverage) + ", error vs sheet " + pct(rasterReal.maeVsTruth);
     if (simVsReal >= 0) realLine += ", twin vs robot " + pct(simVsReal);
     text(realLine, panelX + margin, y + textH * 0.8);
@@ -571,6 +801,7 @@ class Simulator {
       return;
     }
     boolean cacheContainsView = surfaceViewportCache != null
+      && zoom == surfaceCacheZoom
       && visibleX0 >= surfaceCacheX
       && visibleY0 >= surfaceCacheY
       && visibleX1 <= surfaceCacheX + surfaceCacheWidth
@@ -585,18 +816,21 @@ class Simulator {
     surfaceCacheWidth = cacheRight - surfaceCacheX;
     surfaceCacheHeight = cacheBottom - surfaceCacheY;
     surfaceViewportCache = surfaceImage.get(surfaceCacheX, surfaceCacheY, surfaceCacheWidth, surfaceCacheHeight);
+    surfaceCacheZoom = zoom;
+    surfaceCacheVersion++;
   }
 
+  /**
+   * @brief Draws the visible part of the sheet in screen pixels. It is scaled
+   * once per zoom level (ScaledImage_c), not every frame: rescaling the whole
+   * sheet every frame was what made the twin slow.
+   */
   void drawSurfaceViewportCache() {
     if (surfaceViewportCache == null) return;
-    float worldX = surfaceOffsetX + surfaceCacheX + surfaceCacheWidth / 2.0 - surfaceImage.width / 2.0;
-    float worldY = surfaceOffsetY + surfaceImage.height / 2.0 - (surfaceCacheY + surfaceCacheHeight / 2.0);
-    // The world is drawn upside down (scale(zoom, -zoom)); flip the image back.
-    pushMatrix();
-    translate(worldX, worldY);
-    scale(1, -1);
-    image(surfaceViewportCache, 0, 0);
-    popMatrix();
+    float left = surfaceOffsetX + surfaceCacheX - surfaceImage.width / 2.0;   // world mm
+    float top = surfaceOffsetY + surfaceImage.height / 2.0 - surfaceCacheY;   // world mm
+    surfaceView.draw(surfaceViewportCache, surfaceCacheVersion, screenX(left), screenY(top),
+      surfaceCacheWidth * zoom, surfaceCacheHeight * zoom);
   }
 
   void drawGhost() {
@@ -619,6 +853,11 @@ class Simulator {
   // ======================================================================
 
   void handleKey(char pressedKey, int pressedKeyCode) {
+    if (editing) {
+      if (pressedKey == ENTER || pressedKey == RETURN) finishEdit();
+      else editor.handleKey(pressedKey);
+      return;
+    }
     char k = Character.toLowerCase(pressedKey);
     if (k == 'g') { showTelemetry = !showTelemetry; if (showTelemetry) showRaster = false; }
     if (k == 'r') { showRaster = !showRaster; if (showRaster) showTelemetry = false; }
@@ -640,6 +879,15 @@ class Simulator {
       simResult = "Model: " + activeModel.name + ". Press S to scan.";
     }
     if (k == 'c') requestRobotConfig();
+    if (k == 'a' && !liveRunning) fitSheetToRobotScan();
+    if (k == 'l') chooseRobotCsv();
+    if (k == 'i' && !liveRunning) chooseSheetImage();
+    if (k == 'e' && !liveRunning && editor.hasPicture()) editing = true;
+    if (k == 'o') {
+      overlay = (overlay + 1) % 3;
+      String[] what = {"Overlay off: the printed sheet", "Overlay: robot's rebuild on the sheet", "Overlay: twin's rebuild on the sheet"};
+      savedMessage = what[overlay] + " (O to change)";
+    }
     if (pressedKey == '+' || pressedKey == '=') zoom = min(maximumZoom, zoom * 1.2);
     if (pressedKey == '-') zoom = max(minimumZoom, zoom / 1.2);
     if (pressedKey == CODED) {
@@ -692,7 +940,7 @@ class Simulator {
       configStatus,
       simResult,
       tcpStatus + "   " + liveStatus(),
-      "S scan  X stop  N 10 repeats  P model  C robot settings  M mode  R rebuilds  G graphs  T track  +/- zoom  arrows pan",
+      "S scan  X stop  N 10 repeats  P model  I load picture  E edit picture  L load robot scan  A fit sheet to scan  O overlay  C robot settings  M mode  R rebuilds  G graphs  T track  +/- zoom  arrows pan",
       savedMessage
     };
     pushStyle();
@@ -804,6 +1052,220 @@ class Simulator {
 
   String timestamp() {
     return nf(year(), 4) + nf(month(), 2) + nf(day(), 2) + "-" + nf(hour(), 2) + nf(minute(), 2) + nf(second(), 2);
+  }
+
+  /** @brief Puts the scan area in view. */
+  void frameView() {
+    viewCentreX = controller.config.row_length_mm / 2.0 + 40;
+    viewCentreY = controller.config.side * (controller.config.rows - 1) * controller.config.row_pitch_mm / 2.0;
+    float spanX = controller.config.row_length_mm + 220;
+    float spanY = (controller.config.rows - 1) * controller.config.row_pitch_mm + 200;
+    zoom = constrain(min((width - telemetryPanelWidth()) / spanX, height / spanY), minimumZoom, maximumZoom);
+  }
+
+  // ======================================================================
+  // Your own picture as the sheet (I)
+  // ======================================================================
+
+  void chooseSheetImage() {
+    selectInput("Choose the picture to scan (PNG or JPG), or a make_sheet .json", "sheetImageSelected");
+  }
+
+  /** @brief Loads a picture (or a ready-made sheet) and makes it the twin's sheet. */
+  void loadSheetFile(File f) {
+    String n = f.getName();
+    String lower = n.toLowerCase();
+    String stem = n.replaceAll("\\.[^.]*$", "");                // the name as saved
+    String base = stem.replaceAll("[^A-Za-z0-9_-]", "_");      // safe for new files
+    if (lower.endsWith(".pdf")) {
+      savedMessage = "PDFs can't be loaded: open it in Preview, File > Export, PNG (150 pixels/inch), and load the PNG.";
+      return;
+    }
+    // A sheet made by make_sheet.py: its .json next to its _surface.png.
+    if (lower.endsWith(".json")) {
+      JSONObject j = loadJSONObject(f.getAbsolutePath());
+      File png = new File(f.getParentFile(), stem + "_surface.png");
+      PImage img = png.exists() ? loadImage(png.getAbsolutePath()) : null;
+      if (j == null || img == null || !j.hasKey("offset_x_mm")) {
+        savedMessage = n + ": expected a make_sheet.py .json with its _surface.png beside it.";
+        return;
+      }
+      img.save(sketchPath("surface.png"));
+      saveJSONObject(j, sketchPath("surface.json"));
+      installSheet(img, j.getFloat("offset_x_mm"), j.getFloat("offset_y_mm"),
+        j.hasKey("settings") ? j.getJSONObject("settings") : null, j.getString("sheet", base));
+      return;
+    }
+    byte[] bytes = loadBytes(f.getAbsolutePath());
+    PImage pic = loadImage(f.getAbsolutePath());
+    if (pic == null || pic.width <= 0) {
+      savedMessage = n + " could not be opened as a picture (PNG, JPG, GIF or TGA).";
+      return;
+    }
+    // A *_template.png from make_sheet.py: a whole sheet with its placement inside.
+    JSONObject place = pngTextJson(bytes, "rasterbot-template");
+    if (place != null && place.hasKey("w_mm")) {
+      float w = place.getFloat("w_mm"), h = place.getFloat("h_mm");
+      // The template has no scan settings; its sheet's .json (same folder) does.
+      String sheet = place.getString("sheet", base);
+      JSONObject settings = null;
+      File info = new File(f.getParentFile(), sheet + ".json");
+      if (info.exists()) {
+        try {
+          JSONObject ij = loadJSONObject(info.getAbsolutePath());
+          if (ij != null && ij.hasKey("settings")) settings = ij.getJSONObject("settings");
+        }
+        catch (Exception e) {
+          println(info.getName() + " could not be read: " + e.getMessage());
+        }
+      }
+      PImage surf = createImage(round(w), round(h), RGB);
+      surf.copy(pic, 0, 0, pic.width, pic.height, 0, 0, surf.width, surf.height);
+      float ox = place.getFloat("x0_mm") + w / 2, oy = place.getFloat("y0_mm") + h / 2;
+      JSONObject j = new JSONObject();
+      j.setString("sheet", sheet);
+      j.setFloat("offset_x_mm", ox);
+      j.setFloat("offset_y_mm", oy);
+      if (settings != null) j.setJSONObject("settings", settings);
+      surf.save(sketchPath("surface.png"));
+      saveJSONObject(j, sketchPath("surface.json"));
+      installSheet(surf, ox, oy, settings, sheet);
+      if (settings == null) {
+        savedMessage = "Loaded " + n + ". " + sheet + ".json was not beside it, so the scan settings were not changed: "
+          + "type the Rows and Row length printed on the sheet into the dashboard and press C.";
+      }
+      return;
+    }
+    // Any picture: rotate and crop it first, then lay it out like make_sheet.py.
+    // Pictures sent by WhatsApp, email or screenshot lose their size. If the
+    // picture has a page's shape, assume it is a whole A4 page (true size).
+    float ppm = imagePxPerMm(bytes);
+    String note = "";
+    float aspect = max(pic.width, pic.height) / (float) min(pic.width, pic.height);
+    if (Float.isNaN(ppm) && abs(aspect - sqrt(2)) < 0.03) {
+      ppm = max(pic.width, pic.height) / 297.0;
+      note = "assuming the picture is a whole A4 page";
+    }
+    editor.open(pic, n, base, ppm, note);
+    editing = true;
+    savedMessage = "Rotate and crop the picture, then press Enter.";
+  }
+
+  void finishEdit() {
+    editing = false;
+    makeSheetFromPicture(editor.result(), editor.fileName, editor.base, editor.pxPerMm);
+  }
+
+  void cancelEdit() {
+    editing = false;
+    savedMessage = "Picture not used (E opens it again).";
+  }
+
+  /** @brief Asks the printed width, lays the picture out, writes the PDF and switches to it. */
+  void makeSheetFromPicture(PImage pic, String n, String base, float ppm) {
+    boolean known = !Float.isNaN(ppm) && ppm > 1.9 && ppm < 200;
+    float suggested = known ? pic.width / ppm : 150;
+    String why = !known ? "The picture doesn't say how big it is: 150 mm is only a guess. Measure the drawing on your printed sheet."
+      : editor.scaleNote.length() > 0 ? "Measured " + editor.scaleNote + " (if it was printed on A3, multiply by 1.41)."
+      : "Measured from the size saved in the file.";
+    float w = askPrintedWidth(n, round(suggested * 10) / 10.0, why);
+    if (Float.isNaN(w)) {
+      savedMessage = "Cancelled (the width must be 10 to 400 mm).";
+      return;
+    }
+    float h = w * pic.height / (float) pic.width;
+    SheetLayout_c L = layoutSheet(base, w, h, controller.config.row_pitch_mm);
+    if (L == null) {
+      savedMessage = n + " at " + nf(w, 0, 0) + " x " + nf(h, 0, 0) + " mm doesn't fit on A3 with the robot's start area. "
+        + "Press E and crop to just the drawing (A trims white margins), or give a smaller width.";
+      return;
+    }
+    PImage surf = renderSheetSurface(pic, L);
+    JSONObject j = L.toJson();
+    surf.save(sketchPath("sheets/" + base + "_surface.png"));
+    saveJSONObject(j, sketchPath("sheets/" + base + ".json"));
+    String pdfNote;
+    try {
+      writeSheetPdf(pic, L, sketchPath("sheets/" + base + ".pdf"));
+      pdfNote = "Print sheets/" + base + ".pdf at 100% on " + L.pageName.split(" ")[0] + ". ";
+    }
+    catch (Exception e) {
+      pdfNote = "(The PDF could not be written: " + e.getMessage() + ") ";
+    }
+    surf.save(sketchPath("surface.png"));
+    saveJSONObject(j, sketchPath("surface.json"));
+    installSheet(surf, j.getFloat("offset_x_mm"), j.getFloat("offset_y_mm"), j.getJSONObject("settings"), base);
+    savedMessage = pdfNote + "Dashboard: Rows " + L.rows + ", Row length " + round(L.rowLen)
+      + " mm, Row pitch " + nf(L.pitch, 0, 1) + " mm.";
+    println(savedMessage);
+  }
+
+  /**
+   * @brief A: resizes and moves the sheet so it matches the loaded robot scan
+   * (SheetFit.pde), for paper printed at another size or a robot started off
+   * the cross. Saves it as surface.png/json, reloads the scan and rescans.
+   */
+  void fitSheetToRobotScan() {
+    if (simulatorMode != SANDBOX || !realFromFile || lastRobotCsv == null) {
+      savedMessage = "Load a robot scan first (L, in sandbox mode), then press A to fit the sheet to it.";
+      return;
+    }
+    SheetFit_c fit = new SheetFit_c();
+    if (!fit.run(rasterReal, surfaceImage, surfaceOffsetX, surfaceOffsetY, calibrated.offImageReflectance)) {
+      savedMessage = "The robot scan covers too little of the sheet to fit it.";
+      return;
+    }
+    if (fit.after < fit.before + 0.02) {
+      savedMessage = "The sheet already matches the robot scan (match " + nf(fit.before, 0, 2) + "): nothing changed.";
+      return;
+    }
+    PImage surf = fit.scaledSheet(surfaceImage);
+    float ox = surfaceOffsetX + fit.dx, oy = surfaceOffsetY + fit.dy;
+    JSONObject j = loadSheetInfo();
+    if (j == null) j = new JSONObject();
+    j.setString("sheet", sheetName);
+    j.setFloat("offset_x_mm", ox);
+    j.setFloat("offset_y_mm", oy);
+    j.setFloat("fitted_scale", fit.scale * j.getFloat("fitted_scale", 1));
+    j.setString("fitted_to", lastRobotCsv.getName());
+    surf.save(sketchPath("surface.png"));
+    saveJSONObject(j, sketchPath("surface.json"));
+    File csv = lastRobotCsv;
+    installSheet(surf, ox, oy, j.hasKey("settings") ? j.getJSONObject("settings") : null, sheetName);
+    // installSheet clears the robot scan and starts a run: load the scan back
+    // (it sets the twin to the scan's settings), then scan the same way.
+    controller.reset();
+    simRunPending = false;
+    loadRobotCsv(csv);
+    beginSimRun();
+    savedMessage = "Sheet fitted to " + csv.getName() + ": printed at " + round(fit.scale * 100)
+      + "% of the size the twin assumed, moved " + nf(fit.dx, 0, 1) + " mm along the rows and " + nf(fit.dy, 0, 1)
+      + " mm across. Match " + nf(fit.before, 0, 2) + " -> " + nf(fit.after, 0, 2) + ". Twin rescanning.";
+    println(savedMessage);
+  }
+
+  /** @brief Switches the twin to a new sheet and starts a fresh scan of it. */
+  void installSheet(PImage img, float offX, float offY, JSONObject settings, String name) {
+    controller.reset();
+    simRunPending = false;
+    repeatsRemaining = 0;
+    img.loadPixels();
+    surfaceImage = img;
+    surfaceOffsetX = offX;
+    surfaceOffsetY = offY;
+    robot.setSurface(img, offX, offY);
+    surfaceViewportCache = null;
+    surfaceCacheX = -1;
+    sheetName = name;
+    if (settings != null) controller.applyRobotConfig(settings);
+    configStatus = "Sheet \"" + name + "\": " + controller.config.describe() + " (C copies the robot's)";
+    rasterReal.setArea(controller.config, calibrated);
+    realSamples.clear();
+    realTrail.clear();
+    realFromFile = false;
+    simVsReal = -1;
+    frameView();
+    if (simulatorMode == SANDBOX) beginSimRun();
   }
 
   /** @return surface.json from the sketch folder, or null if there is none. */
