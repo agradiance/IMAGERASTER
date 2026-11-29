@@ -18,7 +18,7 @@
 
 // WiFi name (make it unique) and password (at least 8 characters).
 // Port 80 is the template's TCP telemetry; the dashboard uses port 8080.
-RobotWifiAP_c server("RasterBot-1", "change-me-123", 80);
+RobotWifiAP_c server("AXIOM-ONE", "change-me-321", 80);
 
 #include "Robot.h"
 #include "RobotIMU.h"
