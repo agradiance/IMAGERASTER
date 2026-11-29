@@ -80,6 +80,8 @@ class Simulator {
   // ---- Robot settings (fetched from the dashboard in a background thread) ---
   // ---- A saved robot scan, loaded with L (dashboard "Download CSV") ---------
   volatile File pendingCsv = null;
+  /** The robot scan CSV loaded last (A refits the sheet to it). */
+  File lastRobotCsv = null;
   volatile File pendingSheet = null;
   PictureEditor_c editor = new PictureEditor_c();
   boolean editing = false;
@@ -476,6 +478,7 @@ class Simulator {
     }
 
     realFromFile = true;
+    lastRobotCsv = file;
     realSource = file.getName();
     rasterReal.setArea(controller.config, calibrated);
     realSamples.clear();
@@ -876,6 +879,7 @@ class Simulator {
       simResult = "Model: " + activeModel.name + ". Press S to scan.";
     }
     if (k == 'c') requestRobotConfig();
+    if (k == 'a' && !liveRunning) fitSheetToRobotScan();
     if (k == 'l') chooseRobotCsv();
     if (k == 'i' && !liveRunning) chooseSheetImage();
     if (k == 'e' && !liveRunning && editor.hasPicture()) editing = true;
@@ -936,7 +940,7 @@ class Simulator {
       configStatus,
       simResult,
       tcpStatus + "   " + liveStatus(),
-      "S scan  X stop  N 10 repeats  P model  I load picture  E edit picture  L load robot scan  O overlay  C robot settings  M mode  R rebuilds  G graphs  T track  +/- zoom  arrows pan",
+      "S scan  X stop  N 10 repeats  P model  I load picture  E edit picture  L load robot scan  A fit sheet to scan  O overlay  C robot settings  M mode  R rebuilds  G graphs  T track  +/- zoom  arrows pan",
       savedMessage
     };
     pushStyle();
@@ -1193,6 +1197,50 @@ class Simulator {
     installSheet(surf, j.getFloat("offset_x_mm"), j.getFloat("offset_y_mm"), j.getJSONObject("settings"), base);
     savedMessage = pdfNote + "Dashboard: Rows " + L.rows + ", Row length " + round(L.rowLen)
       + " mm, Row pitch " + nf(L.pitch, 0, 1) + " mm.";
+    println(savedMessage);
+  }
+
+  /**
+   * @brief A: resizes and moves the sheet so it matches the loaded robot scan
+   * (SheetFit.pde), for paper printed at another size or a robot started off
+   * the cross. Saves it as surface.png/json, reloads the scan and rescans.
+   */
+  void fitSheetToRobotScan() {
+    if (simulatorMode != SANDBOX || !realFromFile || lastRobotCsv == null) {
+      savedMessage = "Load a robot scan first (L, in sandbox mode), then press A to fit the sheet to it.";
+      return;
+    }
+    SheetFit_c fit = new SheetFit_c();
+    if (!fit.run(rasterReal, surfaceImage, surfaceOffsetX, surfaceOffsetY, calibrated.offImageReflectance)) {
+      savedMessage = "The robot scan covers too little of the sheet to fit it.";
+      return;
+    }
+    if (fit.after < fit.before + 0.02) {
+      savedMessage = "The sheet already matches the robot scan (match " + nf(fit.before, 0, 2) + "): nothing changed.";
+      return;
+    }
+    PImage surf = fit.scaledSheet(surfaceImage);
+    float ox = surfaceOffsetX + fit.dx, oy = surfaceOffsetY + fit.dy;
+    JSONObject j = loadSheetInfo();
+    if (j == null) j = new JSONObject();
+    j.setString("sheet", sheetName);
+    j.setFloat("offset_x_mm", ox);
+    j.setFloat("offset_y_mm", oy);
+    j.setFloat("fitted_scale", fit.scale * j.getFloat("fitted_scale", 1));
+    j.setString("fitted_to", lastRobotCsv.getName());
+    surf.save(sketchPath("surface.png"));
+    saveJSONObject(j, sketchPath("surface.json"));
+    File csv = lastRobotCsv;
+    installSheet(surf, ox, oy, j.hasKey("settings") ? j.getJSONObject("settings") : null, sheetName);
+    // installSheet clears the robot scan and starts a run: load the scan back
+    // (it sets the twin to the scan's settings), then scan the same way.
+    controller.reset();
+    simRunPending = false;
+    loadRobotCsv(csv);
+    beginSimRun();
+    savedMessage = "Sheet fitted to " + csv.getName() + ": printed at " + round(fit.scale * 100)
+      + "% of the size the twin assumed, moved " + nf(fit.dx, 0, 1) + " mm along the rows and " + nf(fit.dy, 0, 1)
+      + " mm across. Match " + nf(fit.before, 0, 2) + " -> " + nf(fit.after, 0, 2) + ". Twin rescanning.";
     println(savedMessage);
   }
 
